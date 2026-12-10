@@ -28,17 +28,20 @@ jobs:
 
       - name: Install Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          accept-android-sdk-licenses: true
+          packages: platform-tools
 
-      - name: Install SDK 34
+      - name: Install Android 34
         run: |
-          sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+          sdkmanager "platforms;android-34" "build-tools;34.0.0"
 
       - name: Install Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.5"
 
-      - name: Extract ZIP
+      - name: Extract project
         run: |
           mkdir extracted
           unzip -q "jci v1.0.zip" -d extracted
@@ -58,7 +61,7 @@ jobs:
           cd "$PROJECT_DIR"
           sh tools/build.sh
 
-      - name: Save APK
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: JavaCloudIDE-APK
