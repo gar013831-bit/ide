@@ -1,8 +1,9 @@
 name: Android CI
 
 # Builds JavaCloud IDE v2.0: runs the self-tests of the core modules, builds the debug APK, checks it and uploads it.
-# Put this file at  .github/workflows/android.yml  in the repository whose ROOT contains settings.gradle
-# (if the project lives in a sub-folder, add `working-directory: <folder>` to the run steps and to setup-gradle's `build-root-directory`).
+# Save as  .github/workflows/android.yml  at the ROOT of the repository.
+# The project folder (the one containing settings.gradle) is found automatically, so it may sit in the repo root
+# or in a sub-folder such as JavaCloudIDE_v2.0/.
 
 on:
   push:
@@ -17,7 +18,7 @@ on:
         default: ""
 
 permissions:
-  contents: write   # only needed to attach the APK to a GitHub Release when a v* tag is pushed
+  contents: write   # only used to attach the APK to a GitHub Release when a v* tag is pushed
 
 concurrency:
   group: android-${{ github.ref }}
@@ -32,6 +33,26 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Locate the project folder
+        run: |
+          SETTINGS=$(find . -maxdepth 3 -name settings.gradle -not -path './.git/*' | head -n 1)
+          if [ -z "$SETTINGS" ]; then
+            echo "::error::settings.gradle was not found in the repository. Files in the repository root:"
+            ls -la
+            exit 1
+          fi
+          DIR=$(dirname "$SETTINGS")
+          echo "PROJECT_DIR=$DIR" >> "$GITHUB_ENV"
+          echo "Project folder: $DIR"
+          cd "$DIR"
+          for f in tools/jc-javac.sh selftest/com/javacloud/ide/selftest/Main.java app/build.gradle core/common/build.gradle; do
+            if [ ! -f "$f" ]; then
+              echo "::error::Missing '$f' in '$DIR'. The upload to GitHub is incomplete (folders such as tools/, selftest/, core/ must be committed too). Content of '$DIR':"
+              ls -la
+              exit 1
+            fi
+          done
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
@@ -45,11 +66,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends xvfb gcc libx11-dev
 
       - name: Core modules self-tests
+        working-directory: ${{ env.PROJECT_DIR }}
         run: |
-          chmod +x tools/jc-javac.sh
-          tools/jc-javac.sh build/selftest-classes
+          sh tools/jc-javac.sh build/selftest-classes
           java -cp build/selftest-classes com.javacloud.ide.selftest.Main 2>&1 | tee selftest.log
-          # fail if the summary line reports failures (the runner also exits non-zero, this is a safety net)
           grep -q "SELFTEST: .* 0 failed" selftest.log
 
       - name: Set up Android SDK
@@ -64,8 +84,10 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.5'
+          build-root-directory: ${{ env.PROJECT_DIR }}
 
       - name: Build debug APK
+        working-directory: ${{ env.PROJECT_DIR }}
         env:
           R8_VERSION: ${{ github.event.inputs.r8_version }}
         run: |
@@ -74,6 +96,7 @@ jobs:
           gradle --no-daemon --stacktrace :app:assembleDebug $EXTRA
 
       - name: Verify and name the APK
+        working-directory: ${{ env.PROJECT_DIR }}
         run: |
           APK=$(find app/build/outputs/apk/debug -name '*.apk' | head -n 1)
           test -n "$APK" || { echo "No APK produced"; exit 1; }
@@ -87,21 +110,22 @@ jobs:
           sha256sum dist/JavaCloud_IDE_v2.0.apk | tee dist/JavaCloud_IDE_v2.0.apk.sha256
 
       - name: Package sources
+        working-directory: ${{ env.PROJECT_DIR }}
         run: |
           zip -qr dist/JavaCloud_IDE_v2.0_Source.zip . \
-            -x '.git/*' -x '*/build/*' -x 'build/*' -x 'dist/*' -x '.gradle/*' -x '*/.gradle/*' -x 'local.properties' -x '*.class'
-          cp README.md CHANGELOG.md dist/
+            -x '.git/*' -x '*/build/*' -x 'build/*' -x 'dist/*' -x '.gradle/*' -x '*/.gradle/*' -x 'local.properties' -x '*.class' -x 'selftest.log'
+          cp README.md CHANGELOG.md dist/ 2>/dev/null || true
 
       - name: Upload APK and docs
         uses: actions/upload-artifact@v4
         with:
           name: JavaCloud_IDE_v2.0
           path: |
-            dist/JavaCloud_IDE_v2.0.apk
-            dist/JavaCloud_IDE_v2.0.apk.sha256
-            dist/JavaCloud_IDE_v2.0_Source.zip
-            dist/README.md
-            dist/CHANGELOG.md
+            ${{ env.PROJECT_DIR }}/dist/JavaCloud_IDE_v2.0.apk
+            ${{ env.PROJECT_DIR }}/dist/JavaCloud_IDE_v2.0.apk.sha256
+            ${{ env.PROJECT_DIR }}/dist/JavaCloud_IDE_v2.0_Source.zip
+            ${{ env.PROJECT_DIR }}/dist/README.md
+            ${{ env.PROJECT_DIR }}/dist/CHANGELOG.md
           if-no-files-found: error
 
       - name: Upload self-test log
@@ -109,7 +133,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: selftest-log
-          path: selftest.log
+          path: ${{ env.PROJECT_DIR }}/selftest.log
           if-no-files-found: ignore
 
       - name: Attach to GitHub Release (v* tags only)
@@ -117,6 +141,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/JavaCloud_IDE_v2.0.apk
-            dist/JavaCloud_IDE_v2.0.apk.sha256
-            dist/JavaCloud_IDE_v2.0_Source.zip
+            ${{ env.PROJECT_DIR }}/dist/JavaCloud_IDE_v2.0.apk
+            ${{ env.PROJECT_DIR }}/dist/JavaCloud_IDE_v2.0.apk.sha256
+            ${{ env.PROJECT_DIR }}/dist/JavaCloud_IDE_v2.0_Source.zip
