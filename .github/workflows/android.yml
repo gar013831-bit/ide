@@ -37,6 +37,16 @@ jobs:
         run: |
           SETTINGS=$(find . -maxdepth 3 -name settings.gradle -not -path './.git/*' | head -n 1)
           if [ -z "$SETTINGS" ]; then
+            # Fallback: the project was uploaded as a .zip file instead of being extracted. Unpack it here.
+            ZIP=$(find . -maxdepth 1 -name '*.zip' | head -n 1)
+            if [ -n "$ZIP" ]; then
+              echo "::warning::No settings.gradle in the repository, but found '$ZIP' - unpacking it for this build. Better: extract the zip and commit its CONTENTS."
+              mkdir -p _unpacked
+              unzip -q "$ZIP" -d _unpacked
+              SETTINGS=$(find _unpacked -maxdepth 3 -name settings.gradle | head -n 1)
+            fi
+          fi
+          if [ -z "$SETTINGS" ]; then
             echo "::error::settings.gradle was not found in the repository. Files in the repository root:"
             ls -la
             exit 1
