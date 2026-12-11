@@ -82,13 +82,25 @@ jobs:
           java -cp build/selftest-classes com.javacloud.ide.selftest.Main 2>&1 | tee selftest.log
           grep -q "SELFTEST: .* 0 failed" selftest.log
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install SDK packages
+      # GitHub's ubuntu runners already ship the Android SDK (ANDROID_HOME). Using it directly is faster and avoids the
+      # android-actions/setup-android download step, which failed while fetching the command-line tools repository.
+      - name: Prepare Android SDK
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platforms;android-34" "build-tools;34.0.0" "platform-tools"
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK"      >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK"  >> "$GITHUB_ENV"
+          echo "SDK: $SDK"
+          ls "$SDK/platforms" "$SDK/build-tools" 2>/dev/null || true
+          if [ -d "$SDK/platforms/android-34" ] && [ -d "$SDK/build-tools/34.0.0" ]; then
+            echo "Platform 34 and build-tools 34.0.0 are preinstalled."
+          else
+            SM=$(ls "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -n 1)
+            test -x "$SM" || { echo "::error::sdkmanager not found under $SDK/cmdline-tools"; exit 1; }
+            yes | "$SM" --sdk_root="$SDK" --licenses > /dev/null || true
+            "$SM" --sdk_root="$SDK" "platforms;android-34" "build-tools;34.0.0"
+          fi
+          # make sure android.jar (packaged into the app as the on-device compiler's class library) exists
+          test -f "$SDK/platforms/android-34/android.jar" || { echo "::error::android.jar for platform 34 is missing"; exit 1; }
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
