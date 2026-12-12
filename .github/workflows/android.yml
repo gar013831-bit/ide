@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       r8_version:
-        description: "Optional: version of com.android.tools:r8 to bundle (enables running programs on the phone). Empty = not bundled."
+        description: "Version of com.android.tools:r8 (D8) to bundle so programs can run on the phone. Empty = 8.2.42."
         required: false
         default: ""
 
@@ -107,15 +107,60 @@ jobs:
         with:
           gradle-version: '8.5'
           build-root-directory: ${{ env.PROJECT_DIR }}
+          cache-disabled: true      # a restored cache from an earlier cancelled run can hang a build; re-enable once it works
+
+      # Step 1 of 2: only configure the project and print its modules. If THIS step hangs, the problem is in the Gradle
+      # scripts or in downloading the Android Gradle Plugin; if it passes, the build step is just compiling.
+      - name: Gradle configuration check
+        working-directory: ${{ env.PROJECT_DIR }}
+        timeout-minutes: 10
+        env:
+          GRADLE_OPTS: -Dorg.gradle.internal.http.connectionTimeout=60000 -Dorg.gradle.internal.http.socketTimeout=120000
+        run: gradle --no-daemon --console=plain --info --stacktrace projects
 
       - name: Build debug APK
         working-directory: ${{ env.PROJECT_DIR }}
+        timeout-minutes: 25
         env:
+          GRADLE_OPTS: -Dorg.gradle.internal.http.connectionTimeout=60000 -Dorg.gradle.internal.http.socketTimeout=120000
           R8_VERSION: ${{ github.event.inputs.r8_version }}
         run: |
-          EXTRA=""
-          if [ -n "$R8_VERSION" ]; then EXTRA="-PwithR8=$R8_VERSION"; fi
-          gradle --no-daemon --stacktrace :app:assembleDebug $EXTRA
+          # D8 (dexer) is bundled by default so that Run works on the phone. If that dependency cannot be resolved the
+          # build is retried without it (Run then explains that D8 is missing instead of failing silently).
+          R8="${R8_VERSION:-8.2.42}"
+
+          # Watchdog: every 3 minutes print what Gradle is doing, so a stall can be diagnosed from the log.
+          TICK=0
+          (
+            while true; do
+              sleep "${WD_INTERVAL:-180}"
+              TICK=$((TICK + 1))
+              echo "::group::watchdog $(date +%T)"
+              ps -eo pid,etime,pcpu,pmem,args | grep -iE '[g]radle' | cut -c1-220 || true
+              du -sh "$HOME/.gradle" 2>/dev/null || true
+              df -h . | tail -n 1
+              if [ "$TICK" -ge 3 ]; then
+                # Still running after ~9 minutes: dump the Gradle threads once per tick to show where it waits.
+                for PID in $(pgrep -f 'GradleDaemon|GradleWrapperMain|gradle-launcher' || true); do
+                  echo "--- jstack $PID"; jstack "$PID" 2>/dev/null | grep -A12 -E '"main"|"Daemon worker|Execution worker' | head -n 60 || true
+                done
+              fi
+              echo "::endgroup::"
+            done
+          ) &
+          WATCHDOG=$!
+
+          set +e
+          # --info: shows dependency downloads and what each task waits for (the first build has no cache)
+          gradle --no-daemon --console=plain --info --stacktrace :app:assembleDebug -PwithR8="$R8"
+          RC=$?
+          if [ $RC -ne 0 ]; then
+            echo "::warning::Build with D8 ($R8) failed (exit $RC); retrying without D8"
+            gradle --no-daemon --console=plain --stacktrace :app:assembleDebug
+            RC=$?
+          fi
+          kill "$WATCHDOG" 2>/dev/null
+          exit $RC
 
       - name: Verify and name the APK
         working-directory: ${{ env.PROJECT_DIR }}
