@@ -1,104 +1,219 @@
+name: Android CI
 
-name: Android APK Build
+# Builds JavaCloud IDE v2.0: runs the self-tests of the core modules, builds the debug APK, checks it and uploads it.
+# Save as  .github/workflows/android.yml  at the ROOT of the repository.
+# The project folder (the one containing settings.gradle) is found automatically, so it may sit in the repo root
+# or in a sub-folder such as JavaCloudIDE_v2.0/.
 
 on:
   push:
-    branches: [main, master]
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
   workflow_dispatch:
+    inputs:
+      r8_version:
+        description: "Version of com.android.tools:r8 (D8) to bundle so programs can run on the phone. Empty = 8.2.42."
+        required: false
+        default: ""
 
 permissions:
-  contents: read
+  contents: write   # only used to attach the APK to a GitHub Release when a v* tag is pushed
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 40
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Extract project ZIP if needed
+      - name: Locate the project folder
         run: |
-          SETTINGS=$(find . -type f \( \
-            -name settings.gradle -o \
-            -name settings.gradle.kts \
-          \) -not -path '*/.git/*' | head -n 1)
-
+          SETTINGS=$(find . -maxdepth 3 -name settings.gradle -not -path './.git/*' | head -n 1)
           if [ -z "$SETTINGS" ]; then
-            ZIP=$(find . -maxdepth 2 -type f -iname '*.zip' | head -n 1)
-
-            if [ -z "$ZIP" ]; then
-              echo "Project ZIP not found!"
-              exit 1
+            # Fallback: the project was uploaded as a .zip file instead of being extracted. Unpack it here.
+            ZIP=$(find . -maxdepth 1 -name '*.zip' | head -n 1)
+            if [ -n "$ZIP" ]; then
+              echo "::warning::No settings.gradle in the repository, but found '$ZIP' - unpacking it for this build. Better: extract the zip and commit its CONTENTS."
+              mkdir -p _unpacked
+              unzip -q "$ZIP" -d _unpacked
+              SETTINGS=$(find _unpacked -maxdepth 3 -name settings.gradle | head -n 1)
             fi
-
-            mkdir -p extracted
-            unzip -q "$ZIP" -d extracted
           fi
-
-          SETTINGS=$(find . -type f \( \
-            -name settings.gradle -o \
-            -name settings.gradle.kts \
-          \) -not -path '*/.git/*' \
-            -not -path '*/build/*' | head -n 1)
-
           if [ -z "$SETTINGS" ]; then
-            echo "settings.gradle not found!"
+            echo "::error::settings.gradle was not found in the repository. Files in the repository root:"
+            ls -la
             exit 1
           fi
+          DIR=$(dirname "$SETTINGS")
+          echo "PROJECT_DIR=$DIR" >> "$GITHUB_ENV"
+          echo "Project folder: $DIR"
+          cd "$DIR"
+          for f in tools/jc-javac.sh selftest/com/javacloud/ide/selftest/Main.java app/build.gradle core/common/build.gradle; do
+            if [ ! -f "$f" ]; then
+              echo "::error::Missing '$f' in '$DIR'. The upload to GitHub is incomplete (folders such as tools/, selftest/, core/ must be committed too). Content of '$DIR':"
+              ls -la
+              exit 1
+            fi
+          done
 
-          PROJECT_DIR=$(dirname "$SETTINGS")
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-
-      - name: Setup Java 17
+      - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Android SDK
+      # Needed by the self-tests: a real X server (Xvfb) and a C compiler + Xlib headers for the Xlib test client.
+      - name: Install test tools
         run: |
-          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb gcc libx11-dev
 
-          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+      - name: Core modules self-tests
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          sh tools/jc-javac.sh build/selftest-classes
+          java -cp build/selftest-classes com.javacloud.ide.selftest.Main 2>&1 | tee selftest.log
+          grep -q "SELFTEST: .* 0 failed" selftest.log
 
-          SM=$(find "$SDK/cmdline-tools" \
-            -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1)
-
-          if [ -n "$SM" ]; then
-            yes | "$SM" --sdk_root="$SDK" --licenses || true
-
-            "$SM" --sdk_root="$SDK" \
-              "platforms;android-34" \
-              "build-tools;34.0.0"
+      # GitHub's ubuntu runners already ship the Android SDK (ANDROID_HOME). Using it directly is faster and avoids the
+      # android-actions/setup-android download step, which failed while fetching the command-line tools repository.
+      - name: Prepare Android SDK
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK"      >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK"  >> "$GITHUB_ENV"
+          echo "SDK: $SDK"
+          ls "$SDK/platforms" "$SDK/build-tools" 2>/dev/null || true
+          if [ -d "$SDK/platforms/android-34" ] && [ -d "$SDK/build-tools/34.0.0" ]; then
+            echo "Platform 34 and build-tools 34.0.0 are preinstalled."
+          else
+            SM=$(ls "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -n 1)
+            test -x "$SM" || { echo "::error::sdkmanager not found under $SDK/cmdline-tools"; exit 1; }
+            yes | "$SM" --sdk_root="$SDK" --licenses > /dev/null || true
+            "$SM" --sdk_root="$SDK" "platforms;android-34" "build-tools;34.0.0"
           fi
+          # make sure android.jar (packaged into the app as the on-device compiler's class library) exists
+          test -f "$SDK/platforms/android-34/android.jar" || { echo "::error::android.jar for platform 34 is missing"; exit 1; }
 
-      - name: Setup Gradle
+      - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.5'
           build-root-directory: ${{ env.PROJECT_DIR }}
+          cache-disabled: true      # a restored cache from an earlier cancelled run can hang a build; re-enable once it works
 
-      - name: Build APK
+      # Step 1 of 2: only configure the project and print its modules. If THIS step hangs, the problem is in the Gradle
+      # scripts or in downloading the Android Gradle Plugin; if it passes, the build step is just compiling.
+      - name: Gradle configuration check
+        working-directory: ${{ env.PROJECT_DIR }}
+        timeout-minutes: 10
+        env:
+          GRADLE_OPTS: -Dorg.gradle.internal.http.connectionTimeout=60000 -Dorg.gradle.internal.http.socketTimeout=120000
+        run: gradle --no-daemon --console=plain --info --stacktrace projects
+
+      - name: Build debug APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        timeout-minutes: 25
+        env:
+          GRADLE_OPTS: -Dorg.gradle.internal.http.connectionTimeout=60000 -Dorg.gradle.internal.http.socketTimeout=120000
+          R8_VERSION: ${{ github.event.inputs.r8_version }}
+        run: |
+          # D8 (dexer) is bundled by default so that Run works on the phone. If that dependency cannot be resolved the
+          # build is retried without it (Run then explains that D8 is missing instead of failing silently).
+          R8="${R8_VERSION:-8.2.42}"
+
+          # Watchdog: every 3 minutes print what Gradle is doing, so a stall can be diagnosed from the log.
+          TICK=0
+          (
+            while true; do
+              sleep "${WD_INTERVAL:-180}"
+              TICK=$((TICK + 1))
+              echo "::group::watchdog $(date +%T)"
+              ps -eo pid,etime,pcpu,pmem,args | grep -iE '[g]radle' | cut -c1-220 || true
+              du -sh "$HOME/.gradle" 2>/dev/null || true
+              df -h . | tail -n 1
+              if [ "$TICK" -ge 3 ]; then
+                # Still running after ~9 minutes: dump the Gradle threads once per tick to show where it waits.
+                for PID in $(pgrep -f 'GradleDaemon|GradleWrapperMain|gradle-launcher' || true); do
+                  echo "--- jstack $PID"; jstack "$PID" 2>/dev/null | grep -A12 -E '"main"|"Daemon worker|Execution worker' | head -n 60 || true
+                done
+              fi
+              echo "::endgroup::"
+            done
+          ) &
+          WATCHDOG=$!
+
+          set +e
+          # --info: shows dependency downloads and what each task waits for (the first build has no cache)
+          gradle --no-daemon --console=plain --info --stacktrace :app:assembleDebug -PwithR8="$R8"
+          RC=$?
+          if [ $RC -ne 0 ]; then
+            echo "::warning::Build with D8 ($R8) failed (exit $RC); retrying without D8"
+            gradle --no-daemon --console=plain --stacktrace :app:assembleDebug
+            RC=$?
+          fi
+          kill "$WATCHDOG" 2>/dev/null
+          exit $RC
+
+      - name: Verify and name the APK
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
-          gradle --no-daemon --stacktrace :app:assembleDebug
-
-      - name: Check APK
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: |
-          APK=$(find app/build/outputs/apk/debug \
-            -name '*.apk' | head -n 1)
-
-          test -n "$APK"
-          unzip -tq "$APK"
-
+          APK=$(find app/build/outputs/apk/debug -name '*.apk' | head -n 1)
+          test -n "$APK" || { echo "No APK produced"; exit 1; }
+          test -s "$APK" || { echo "APK is empty"; exit 1; }
+          unzip -tq "$APK"                      # ZIP integrity
+          unzip -l "$APK" | grep -q "classes.dex"
+          unzip -l "$APK" | grep -q "AndroidManifest.xml"
+          # the on-device compiler needs these: assets + classes inside the dex files
+          unzip -l "$APK" | grep -q "assets/android-api34.jar"      || { echo "::error::android-api34.jar asset missing"; exit 1; }
+          unzip -l "$APK" | grep -q "assets/desktop-api-jdk21.jar"  || { echo "::error::desktop-api-jdk21.jar asset missing"; exit 1; }
+          unzip -p "$APK" 'classes*.dex' | grep -aq 'Lorg/eclipse/jdt/internal/compiler/batch/Main;' || { echo "::error::ECJ is not in the APK"; exit 1; }
+          unzip -p "$APK" 'classes*.dex' | grep -aq 'Ljavax/lang/model/SourceVersion;'                || { echo "::error::SourceVersion stub is not in the APK (ECJ would crash on the phone)"; exit 1; }
+          if unzip -p "$APK" 'classes*.dex' | grep -aq 'Lcom/android/tools/r8/D8;'; then echo "D8 is bundled: Run works on the phone"; else echo "::warning::D8 is NOT bundled: Run on the phone will say so"; fi
           mkdir -p dist
-          cp "$APK" dist/JavaCloud_IDE.apk
+          cp "$APK" dist/JavaCloud_IDE_v2.0.apk
+          ls -l dist/JavaCloud_IDE_v2.0.apk
+          sha256sum dist/JavaCloud_IDE_v2.0.apk | tee dist/JavaCloud_IDE_v2.0.apk.sha256
 
-      - name: Upload APK
+      - name: Package sources
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          zip -qr dist/JavaCloud_IDE_v2.0_Source.zip . \
+            -x '.git/*' -x '*/build/*' -x 'build/*' -x 'dist/*' -x '.gradle/*' -x '*/.gradle/*' -x 'local.properties' -x '*.class' -x 'selftest.log'
+          cp README.md CHANGELOG.md dist/ 2>/dev/null || true
+
+      - name: Upload APK and docs
         uses: actions/upload-artifact@v4
         with:
-          name: JavaCloud-IDE-APK
-          path: ${{ env.PROJECT_DIR }}/dist/JavaCloud_IDE.apk
+          name: JavaCloud_IDE_v2.0
+          path: |
+            ${{ env.PROJECT_DIR }}/dist/JavaCloud_IDE_v2.0.apk
+            ${{ env.PROJECT_DIR }}/dist/JavaCloud_IDE_v2.0.apk.sha256
+            ${{ env.PROJECT_DIR }}/dist/JavaCloud_IDE_v2.0_Source.zip
+            ${{ env.PROJECT_DIR }}/dist/README.md
+            ${{ env.PROJECT_DIR }}/dist/CHANGELOG.md
+          if-no-files-found: error
+
+      - name: Upload self-test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: selftest-log
+          path: ${{ env.PROJECT_DIR }}/selftest.log
+          if-no-files-found: ignore
+
+      - name: Attach to GitHub Release (v* tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ${{ env.PROJECT_DIR }}/dist/JavaCloud_IDE_v2.0.apk
+            ${{ env.PROJECT_DIR }}/dist/JavaCloud_IDE_v2.0.apk.sha256
+            ${{ env.PROJECT_DIR }}/dist/JavaCloud_IDE_v2.0_Source.zip
